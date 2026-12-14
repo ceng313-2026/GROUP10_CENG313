@@ -260,3 +260,77 @@ def with_threshold(predictions, threshold):
     low = out["prob"] < threshold
     out.loc[low, ["z", "y", "x"]] = -1
     return out
+
+# ---------------------------------------------------------------------------
+# Assignment 2: small 3D U-Net that predicts a motor "heatmap"
+# ---------------------------------------------------------------------------
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class ConvBlock3d(nn.Module):
+    """Two 3x3x3 convolutions, each followed by normalization and ReLU.
+    padding=1 keeps the size the same, so only the number of channels changes."""
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class UNet3D(nn.Module):
+    """Small 3D U-Net with 3 levels (16-32-64 channels).
+
+    Input : (batch, 1, z, y, x)  normalized volume patch
+    Output: (batch, 1, z, y, x)  logits; torch.sigmoid(output) is the heatmap (0..1).
+    The highest point of the heatmap is the motor position,
+    its value is the confidence that there is a motor.
+
+    Down path: size / 2 at each level, so the model sees a wider area.
+    Up path:   size * 2 at each level, and we add the matching down-path features
+               (skip connection) so the fine position details are not lost.
+    """
+
+    def __init__(self, in_ch=1, channels=(16, 32, 64)):
+        super().__init__()
+        c1, c2, c3 = channels
+        self.enc1 = ConvBlock3d(in_ch, c1)           # full size
+        self.enc2 = ConvBlock3d(c1, c2)              # 1/2 size
+        self.bottom = ConvBlock3d(c2, c3)            # 1/4 size
+        self.pool = nn.MaxPool3d(2)
+        self.up2 = nn.ConvTranspose3d(c3, c2, kernel_size=2, stride=2)
+        self.dec2 = ConvBlock3d(c2 + c2, c2)
+        self.up1 = nn.ConvTranspose3d(c2, c1, kernel_size=2, stride=2)
+        self.dec1 = ConvBlock3d(c1 + c1, c1)
+        self.head = nn.Conv3d(c1, 1, kernel_size=1)
+        # Motors are rare, so start the output near 0 (sigmoid(-4) ~ 0.02).
+        nn.init.constant_(self.head.bias, -4.0)
+
+    def forward(self, x):
+        # Each side must be divisible by 4 (two poolings). Pad if needed, crop at the end.
+        z, y, w = x.shape[-3:]
+        pad = [(-s) % 4 for s in (w, y, z)]
+        x = F.pad(x, (0, pad[0], 0, pad[1], 0, pad[2]))
+
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        b = self.bottom(self.pool(e2))
+        d2 = self.dec2(torch.cat([self.up2(b), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
+        out = self.head(d1)
+        return out[..., :z, :y, :w]
+
+
+def count_parameters(model):
+    """Number of trainable numbers (weights) in the model."""
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
