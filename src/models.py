@@ -334,3 +334,96 @@ class UNet3D(nn.Module):
 def count_parameters(model):
     """Number of trainable numbers (weights) in the model."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2: whole-volume prediction with overlapping windows
+# ---------------------------------------------------------------------------
+
+def window_starts(size, patch, step):
+    """Start positions of the windows on one axis.
+    Windows go from 0 with the given step; the last one always touches the end,
+    so no part of the volume is left out."""
+    if size <= patch:
+        return [0]
+    starts = list(range(0, size - patch + 1, step))
+    if starts[-1] != size - patch:
+        starts.append(size - patch)
+    return starts
+
+
+@torch.no_grad()
+def predict_heatmap(model, vol, patch=(32, 96, 96), overlap=0.5, batch_size=4, device="cpu"):
+    """Run the model on the whole (normalized) volume and return a heatmap (0..1)
+    with the same shape as the volume.
+
+    The model is trained on patches, so we cut the volume into overlapping windows,
+    predict each window and put the results back. Where windows overlap we take
+    the average, so the edges of one window are helped by its neighbours."""
+    model.eval()
+    vol = torch.as_tensor(vol, dtype=torch.float32)
+    # if the volume is smaller than the patch on an axis, pad it with zeros
+    pad = [max(p - s, 0) for s, p in zip(vol.shape, patch)]
+    vol = F.pad(vol, (0, pad[2], 0, pad[1], 0, pad[0]))
+    shape = vol.shape
+
+    heat = torch.zeros(shape)
+    count = torch.zeros(shape)
+    steps = [max(int(p * (1 - overlap)), 1) for p in patch]
+    corners = [(z, y, x)
+               for z in window_starts(shape[0], patch[0], steps[0])
+               for y in window_starts(shape[1], patch[1], steps[1])
+               for x in window_starts(shape[2], patch[2], steps[2])]
+
+    pz, py, px = patch
+    for i in range(0, len(corners), batch_size):
+        group = corners[i:i + batch_size]
+        x_in = torch.stack([vol[z:z + pz, y:y + py, x:x + px] for z, y, x in group])
+        out = torch.sigmoid(model(x_in[:, None].to(device)))[:, 0].cpu()
+        for (z, y, x), o in zip(group, out):
+            heat[z:z + pz, y:y + py, x:x + px] += o
+            count[z:z + pz, y:y + py, x:x + px] += 1
+
+    heat = heat / count
+    # remove the zero padding again
+    return heat[:shape[0] - pad[0], :shape[1] - pad[1], :shape[2] - pad[2]].numpy()
+
+
+def find_peak(heat):
+    """Brightest point of the heatmap: its position (z, y, x) and its value.
+    The value is our confidence that there is a motor."""
+    k = int(np.argmax(heat))
+    z, y, x = np.unravel_index(k, heat.shape)
+    return (int(z), int(y), int(x)), float(heat[z, y, x])
+
+
+def to_original(z, y, x, factor):
+    """Small-volume voxel -> original voxel: * factor + factor // 2
+    (the center of the factor x factor x factor block, same as B2)."""
+    return tuple(int(c * factor + factor // 2) for c in (z, y, x))
+
+
+class HeatmapCNN:
+    """Wraps a trained UNet3D with the same predict() interface as B0/B1/B2.
+
+    predict(tomos) returns tomo_id, z, y, x (ORIGINAL voxels) and prob (peak value).
+    Use with_threshold() to turn low-prob rows into "no motor" (-1).
+    Training is done in src/train.py, not here."""
+
+    def __init__(self, model, volume_dir, patch=(32, 96, 96), overlap=0.5,
+                 batch_size=4, device="cpu"):
+        self.model = model.to(device)
+        self.volume_dir = Path(volume_dir)
+        self.patch, self.overlap = patch, overlap
+        self.batch_size, self.device = batch_size, device
+
+    def predict(self, tomos):
+        rows = []
+        for tomo_id in tomos["tomo_id"]:
+            vol, meta = data.load_downsampled(self.volume_dir / f"{tomo_id}.npz")
+            heat = predict_heatmap(self.model, normalize_volume(vol), self.patch,
+                                   self.overlap, self.batch_size, self.device)
+            (z, y, x), p = find_peak(heat)
+            z, y, x = to_original(z, y, x, meta["factor"])
+            rows.append({"tomo_id": tomo_id, "z": z, "y": y, "x": x, "prob": p})
+        return pd.DataFrame(rows)
