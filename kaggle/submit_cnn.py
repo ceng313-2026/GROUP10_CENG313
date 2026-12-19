@@ -1,0 +1,112 @@
+"""Kaggle submission for the Assignment 2 model (3D U-Net heatmap, src/models.py UNet3D).
+
+How to use:
+  1. Train the model (src/train.py). It writes runs/<name>/best.pt and history.json.
+  2. Make a Kaggle Dataset "group10-motor-cnn-weights" that holds, at its top level:
+         best.pt          the trained weights
+         history.json     the training history (the threshold is read from it)
+         src/             a copy of our repository's src/ folder (same commit as the training)
+     The submission notebook has no internet and cannot clone the repository, so the model
+     code travels with the weights. This also guarantees the code matches the weights.
+  3. Kaggle -> competition page -> Code -> New Notebook
+     Settings: Internet OFF (required for this code competition), Accelerator GPU T4
+     Add Input -> Your Work / Datasets -> "group10-motor-cnn-weights"
+     (the competition data is already there)
+  4. Paste this whole file into one cell and Run All
+  5. "Save Version" -> "Save & Run All (Commit)"
+  6. When the run finishes: notebook's Output tab -> "Submit" (late submission)
+
+Steps: downsample each test tomogram 8x with the same function as the training data
+(src/data.py downsample_tomogram), normalize it, predict the heatmap with overlapping
+windows, take the brightest point, map it back to original voxels, and write
+"no motor" (-1) when the peak is below the threshold chosen on validation.
+"""
+
+import json
+import sys
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+import pandas as pd
+
+INPUT = Path("/kaggle/input")
+OUT = Path("/kaggle/working/submission.csv")
+FACTOR = 8            # must match the training data (group10-byu-downsampled-8x)
+OVERLAP = 0.5         # window overlap in predict_heatmap
+THRESHOLD = None      # None: read it from history.json (best epoch); or set a number
+
+
+# ---------------------------------------------------------------------------
+# find the input folders
+# ---------------------------------------------------------------------------
+
+def find_dir(marker):
+    """Folder under /kaggle/input that contains `marker` (file or folder)."""
+    for depth in range(5):
+        hits = sorted(INPUT.glob("/".join(["*"] * depth + [marker])))
+        if hits:
+            return hits[0].parent
+    for p in sorted(INPUT.glob("*")) + sorted(INPUT.glob("*/*")):
+        print(p)
+    raise FileNotFoundError(f"{marker} not found under {INPUT}")
+
+
+DATA = find_dir("train_labels.csv")      # competition data
+WEIGHTS = find_dir("best.pt")            # our weights dataset (with src/)
+print("Competition data:", DATA)
+print("Weights and code:", WEIGHTS)
+
+sys.path.insert(0, str(WEIGHTS))
+import torch  # noqa: E402
+from src import data, models  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# model, patch size and threshold from the training run
+# ---------------------------------------------------------------------------
+
+with open(WEIGHTS / "history.json") as f:
+    run = json.load(f)
+best = max(run["history"], key=lambda r: r["val_f2"])
+patch = tuple(run["settings"]["patch"])
+threshold = best["threshold"] if THRESHOLD is None else THRESHOLD
+print(f"best epoch {best['epoch']}: val F2 {best['val_f2']:.3f}, threshold {threshold:.3f}, patch {patch}")
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = models.UNet3D()
+model.load_state_dict(torch.load(WEIGHTS / "best.pt", map_location=device))
+model = model.to(device).eval()
+print("device:", device, "| parameters:", models.count_parameters(model))
+
+
+# ---------------------------------------------------------------------------
+# predict every test tomogram
+# ---------------------------------------------------------------------------
+
+def downsample(tomo_dir):
+    """Runs in a worker process: reading and shrinking the JPEG slices is the slow part."""
+    return tomo_dir.name, data.downsample_tomogram(tomo_dir, factor=FACTOR)
+
+
+test_dirs = sorted(p for p in (DATA / "test").iterdir() if p.is_dir())
+print(len(test_dirs), "test tomograms")
+
+rows, start = [], time.time()
+with Pool() as pool:
+    # the CPU workers downsample the next tomograms while the GPU predicts this one
+    for i, (tomo_id, vol) in enumerate(pool.imap(downsample, test_dirs), 1):
+        heat = models.predict_heatmap(model, models.normalize_volume(vol), patch=patch,
+                                      overlap=OVERLAP, device=device)
+        (z, y, x), prob = models.find_peak(heat)
+        z, y, x = models.to_original(z, y, x, FACTOR)
+        rows.append({"tomo_id": tomo_id, "z": z, "y": y, "x": x, "prob": prob})
+        print(f"{i}/{len(test_dirs)} {tomo_id}: peak {prob:.3f} at ({z}, {y}, {x})  "
+              f"{time.time() - start:.0f}s", flush=True)
+
+preds = models.with_threshold(pd.DataFrame(rows), threshold)
+submission = preds[["tomo_id", "z", "y", "x"]].rename(
+    columns={"z": "Motor axis 0", "y": "Motor axis 1", "x": "Motor axis 2"})
+submission.to_csv(OUT, index=False)
+print(submission)
+print(f"Wrote {len(submission)} rows to {OUT}; "
+      f"{int((submission['Motor axis 0'] >= 0).sum())} with a motor")

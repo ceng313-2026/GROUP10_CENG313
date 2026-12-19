@@ -4,4 +4,5 @@ pillow
 matplotlib
 scipy
 scikit-learn
+torch
 kagglehub
