@@ -15,6 +15,13 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
+try:  # PyTorch is only needed for the Assignment 2 training data (MotorPatchDataset)
+    import torch
+    from torch.utils.data import Dataset as _TorchDataset
+except ImportError:
+    torch = None
+    _TorchDataset = object
+
 # Short names used everywhere in the project, mapped from the original CSV headers.
 LABEL_COLUMNS = {
     "Motor axis 0": "z",
@@ -128,3 +135,139 @@ def load_downsampled(npz_path):
     """Read one file written by kaggle/downsample_train.py."""
     with np.load(npz_path) as f:
         return f["volume"], {k: f[k].item() for k in f.files if k != "volume"}
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2: training patches for the 3D U-Net (src/models.py UNet3D)
+# ---------------------------------------------------------------------------
+
+def to_small(c, factor):
+    """Original voxel coordinate -> coordinate in the downsampled volume.
+
+    Small voxel i averages original voxels i*f ... i*f+f-1, so its centre is i*f + (f-1)/2.
+    This is the inverse of that, and it matches models.to_original (c * f + f // 2)
+    to within half an original voxel.
+    """
+    return (np.asarray(c, dtype=np.float64) + 0.5) / factor - 0.5
+
+
+def gaussian_heatmap(shape, centers, sigma=2.0):
+    """Heatmap of the given shape: 1 at each motor centre, falling off as a Gaussian.
+
+    shape  : (z, y, x) of the patch
+    centers: array (n, 3) of motor centres in patch coordinates (may lie outside the patch)
+    sigma  : width in downsampled voxels. 1000 Angstrom is 6-19 small voxels (8x), so 2 keeps
+             the peak well inside the scoring radius.
+    Several motors: the maximum of their Gaussians, so a peak is always 1 high.
+    No motor: all zeros.
+    """
+    heat = np.zeros(shape, dtype=np.float32)
+    if len(centers) == 0:
+        return heat
+    zz, yy, xx = (np.arange(n, dtype=np.float32) for n in shape)
+    for cz, cy, cx in np.asarray(centers, dtype=np.float32):
+        # separable: exp(-(dz^2 + dy^2 + dx^2) / 2 sigma^2) = gz * gy * gx
+        gz = np.exp(-((zz - cz) ** 2) / (2 * sigma ** 2))
+        gy = np.exp(-((yy - cy) ** 2) / (2 * sigma ** 2))
+        gx = np.exp(-((xx - cx) ** 2) / (2 * sigma ** 2))
+        np.maximum(heat, gz[:, None, None] * gy[None, :, None] * gx[None, None, :], out=heat)
+    return heat
+
+
+class MotorPatchDataset(_TorchDataset):
+    """Random 3D patches of the downsampled tomograms with their target heatmap.
+
+    Each item is (patch, target), both float32 tensors of shape (1, z, y, x):
+      patch : volume crop normalized with the WHOLE tomogram's mean and std, exactly like
+              models.normalize_volume, so training and HeatmapCNN.predict see the same values
+      target: gaussian_heatmap of every motor of that tomogram that falls near the crop
+
+    labels     : data.load_labels rows (one per motor; -1 rows for tomograms without a motor)
+    tomo_ids   : tomograms to draw from (the training split only)
+    volume_dir : folder with <tomo_id>.npz from kaggle/downsample_train.py
+    patch      : (z, y, x) crop size; must match the patch HeatmapCNN predicts with
+    pos_fraction: share of items centred near a motor. Motors are rare, so without this most
+                  patches would be empty and the model could learn to predict 0 everywhere.
+    length     : items per epoch (default 2 per tomogram). Every item is a NEW random crop.
+    margin     : a motor in a positive patch is at least this many voxels from the patch edge
+    augment    : random flips in y and x, a 90 degree turn in the y-x plane (square patches),
+                 and a small brightness/contrast change. The cell has no "up" in the y-x plane,
+                 so these make the same motor look new; z is not flipped, it is the tilt axis.
+
+    All volumes are loaded once and kept as uint8 (the whole training set is about 0.3 GB at 8x).
+    Randomness comes from torch's generator, so train.set_seed makes runs repeatable and every
+    DataLoader worker and every epoch draws different crops.
+    """
+
+    def __init__(self, labels, tomo_ids, volume_dir, patch=(32, 96, 96), pos_fraction=0.5,
+                 length=None, sigma=2.0, margin=4, augment=True):
+        if torch is None:
+            raise ImportError("MotorPatchDataset needs PyTorch")
+        self.patch = tuple(int(p) for p in patch)
+        self.pos_fraction, self.sigma, self.margin, self.augment = pos_fraction, sigma, margin, augment
+        volume_dir = Path(volume_dir)
+
+        self.vols, self.stats, self.motors = [], [], []
+        for tomo_id in tomo_ids:
+            vol, meta = load_downsampled(volume_dir / f"{tomo_id}.npz")
+            mean, std = float(vol.mean()), float(vol.std()) + 1e-6
+            # Pad small volumes up to the patch size with the mean, which is 0 after
+            # normalization: the same zero padding HeatmapCNN.predict uses.
+            pad = [(0, max(p - s, 0)) for s, p in zip(vol.shape, self.patch)]
+            if any(after for _, after in pad):
+                vol = np.pad(vol, pad, constant_values=int(round(mean)))
+            rows = labels[(labels["tomo_id"] == tomo_id) & (labels["z"] >= 0)]
+            centers = to_small(rows[["z", "y", "x"]].to_numpy(), meta["factor"])
+            self.vols.append(vol)
+            self.stats.append((mean, std))
+            self.motors.append(centers.reshape(-1, 3))
+        self.positives = [(t, m) for t, c in enumerate(self.motors) for m in range(len(c))]
+        self.length = int(length) if length else 2 * len(self.vols)
+
+    def __len__(self):
+        return self.length
+
+    def _corner(self, rng, size, patch, center=None):
+        """Start of the crop on one axis; with a centre, the crop contains it."""
+        hi = size - patch
+        if center is None:
+            return int(rng.integers(0, hi + 1))
+        m = min(self.margin, (patch - 1) // 2)
+        lo_c = int(np.ceil(center - (patch - 1 - m)))     # centre sits at most m from the far edge
+        hi_c = int(np.floor(center - m))                  # and at least m from the near edge
+        lo_c, hi_c = max(lo_c, 0), min(hi_c, hi)
+        if lo_c > hi_c:                                   # motor at the volume edge: clamp
+            return int(np.clip(round(center - patch / 2), 0, hi))
+        return int(rng.integers(lo_c, hi_c + 1))
+
+    def sample(self, rng):
+        """One (patch, target) pair as numpy arrays of shape (z, y, x)."""
+        if self.positives and rng.random() < self.pos_fraction:
+            t, m = self.positives[int(rng.integers(len(self.positives)))]
+            center = self.motors[t][m]
+        else:
+            t, center = int(rng.integers(len(self.vols))), None
+        vol = self.vols[t]
+        corner = [self._corner(rng, s, p, None if center is None else center[i])
+                  for i, (s, p) in enumerate(zip(vol.shape, self.patch))]
+        (z0, y0, x0), (pz, py, px) = corner, self.patch
+        mean, std = self.stats[t]
+        x = (vol[z0:z0 + pz, y0:y0 + py, x0:x0 + px].astype(np.float32) - mean) / std
+        y = gaussian_heatmap(self.patch, self.motors[t] - np.array(corner), self.sigma)
+
+        if self.augment:
+            if rng.random() < 0.5:
+                x, y = x[:, ::-1], y[:, ::-1]
+            if rng.random() < 0.5:
+                x, y = x[:, :, ::-1], y[:, :, ::-1]
+            if py == px:
+                k = int(rng.integers(4))
+                x, y = np.rot90(x, k, axes=(1, 2)), np.rot90(y, k, axes=(1, 2))
+            x = x * rng.uniform(0.9, 1.1) + rng.uniform(-0.1, 0.1)
+        return np.ascontiguousarray(x, dtype=np.float32), np.ascontiguousarray(y, dtype=np.float32)
+
+    def __getitem__(self, i):
+        rng = np.random.default_rng(int(torch.randint(0, 2 ** 31 - 1, (1,)).item()))
+        x, y = self.sample(rng)
+        return torch.from_numpy(x[None]), torch.from_numpy(y[None])
+
