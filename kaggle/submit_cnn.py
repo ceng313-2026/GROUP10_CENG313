@@ -18,7 +18,8 @@ How to use:
 
 Steps: downsample each test tomogram 8x with the same function as the training data
 (src/data.py downsample_tomogram), normalize it, predict the heatmap with overlapping
-windows, take the brightest point, map it back to original voxels, and write
+windows (averaged over 8 turned/mirrored views, models.predict_heatmap_tta), take the
+brightest point, map it back to original voxels, and write
 "no motor" (-1) when the peak is below the threshold chosen on validation.
 """
 
@@ -35,6 +36,11 @@ OUT = Path("/kaggle/working/submission.csv")
 FACTOR = 8            # must match the training data (group10-byu-downsampled-8x)
 OVERLAP = 0.5         # window overlap in predict_heatmap
 THRESHOLD = None      # None: read it from history.json (best epoch); or set a number
+N_TTA = 8             # views averaged by models.predict_heatmap_tta (1 = no TTA)
+# history.json's threshold was chosen WITHOUT TTA. Averaging 8 views lowers the peaks,
+# so with TTA we use the threshold chosen on the 130 validation tomograms with 8 views
+# (val F2 0.635 vs 0.580 without TTA, same weights).
+THRESHOLD_TTA8 = 0.033310554921627
 
 
 # ---------------------------------------------------------------------------
@@ -69,8 +75,16 @@ with open(WEIGHTS / "history.json") as f:
     run = json.load(f)
 best = max(run["history"], key=lambda r: r["val_f2"])
 patch = tuple(run["settings"]["patch"])
-threshold = best["threshold"] if THRESHOLD is None else THRESHOLD
-print(f"best epoch {best['epoch']}: val F2 {best['val_f2']:.3f}, threshold {threshold:.3f}, patch {patch}")
+if THRESHOLD is not None:
+    threshold = THRESHOLD
+elif N_TTA == 8:
+    threshold = THRESHOLD_TTA8
+elif N_TTA == 1:
+    threshold = best["threshold"]
+else:
+    raise ValueError(f"no threshold chosen for N_TTA={N_TTA}; set THRESHOLD")
+print(f"best epoch {best['epoch']}: val F2 {best['val_f2']:.3f} (no TTA), patch {patch}")
+print(f"TTA views: {N_TTA}, threshold {threshold:.4f}")
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = models.UNet3D()
@@ -95,8 +109,8 @@ rows, start = [], time.time()
 with Pool() as pool:
     # the CPU workers downsample the next tomograms while the GPU predicts this one
     for i, (tomo_id, vol) in enumerate(pool.imap(downsample, test_dirs), 1):
-        heat = models.predict_heatmap(model, models.normalize_volume(vol), patch=patch,
-                                      overlap=OVERLAP, device=device)
+        heat = models.predict_heatmap_tta(model, models.normalize_volume(vol), N_TTA,
+                                          patch=patch, overlap=OVERLAP, device=device)
         (z, y, x), prob = models.find_peak(heat)
         z, y, x = models.to_original(z, y, x, FACTOR)
         rows.append({"tomo_id": tomo_id, "z": z, "y": y, "x": x, "prob": prob})
