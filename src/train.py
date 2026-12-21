@@ -22,9 +22,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+from scipy import ndimage
 from torch.utils.data import DataLoader
 
-from src import models, utils
+from src import data, models, utils
 
 
 def set_seed(seed=42):
@@ -83,7 +84,8 @@ def validate(model, val_tomos, val_labels, volume_dir, patch, device):
 
 def train(model, train_set, val_tomos, val_labels, volume_dir, out_dir="runs/cnn_v1",
           epochs=30, batch_size=4, lr=1e-3, weight_decay=1e-4, pos_weight=1.0,
-          patch=(32, 96, 96), num_workers=2, device=None, seed=42):
+          patch=(32, 96, 96), num_workers=2, device=None, seed=42, lr_schedule=None,
+          max_hours=None):
     """Train the U-Net and keep the epoch with the best validation F2.
 
     val_tomos : one row per validation tomogram (needs tomo_id)
@@ -91,6 +93,10 @@ def train(model, train_set, val_tomos, val_labels, volume_dir, out_dir="runs/cnn
     volume_dir: folder with the downsampled <tomo_id>.npz files
     pos_weight: >1 makes missing the motor cost more than a false bright spot
                 (the motor is a very small part of a patch).
+    lr_schedule: None = same lr in every epoch (v1). "cosine" = lr goes down slowly to 0 until
+                 the last epoch, so the last epochs change the weights less and F2 is more stable.
+    max_hours : if given, training stops after the epoch that passes this time
+                (Kaggle stops a run after 12 hours, so the saved best.pt is not lost).
 
     Writes out_dir/best.pt (weights) and out_dir/history.json (one row per epoch).
     Returns the history list.
@@ -108,12 +114,20 @@ def train(model, train_set, val_tomos, val_labels, volume_dir, out_dir="runs/cnn
         raise ValueError(f"train_set has {len(train_set)} items, fewer than one batch ({batch_size})")
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(float(pos_weight), device=device))
+    scheduler = None
+    if lr_schedule == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    elif lr_schedule is not None:
+        raise ValueError(f"unknown lr_schedule: {lr_schedule}")
 
-    history, best_f2 = [], -1.0
+    history, best_f2, train_start = [], -1.0, time.time()
     for epoch in range(1, epochs + 1):
         start = time.time()
+        epoch_lr = optimizer.param_groups[0]["lr"]
         train_loss = train_one_epoch(model, loader, optimizer, loss_fn, device)
-        row = {"epoch": epoch, "train_loss": train_loss,
+        if scheduler is not None:
+            scheduler.step()
+        row = {"epoch": epoch, "train_loss": train_loss, "lr": epoch_lr,
                **validate(model, val_tomos, val_labels, volume_dir, patch, device)}
         row["seconds"] = round(time.time() - start, 1)
         row["best"] = row["val_f2"] > best_f2
@@ -124,11 +138,15 @@ def train(model, train_set, val_tomos, val_labels, volume_dir, out_dir="runs/cnn
         with open(out_dir / "history.json", "w") as f:
             json.dump({"settings": {"epochs": epochs, "batch_size": batch_size, "lr": lr,
                                     "weight_decay": weight_decay, "pos_weight": pos_weight,
-                                    "patch": list(patch), "seed": seed},
+                                    "patch": list(patch), "seed": seed,
+                                    "lr_schedule": lr_schedule, "max_hours": max_hours},
                        "history": history}, f, indent=1)
         print(f"epoch {epoch:2d}  loss {train_loss:.4f}  val F2 {row['val_f2']:.3f}"
               f"  thr {row['threshold']:.2f}  tp {row['tp']} fp {row['fp']} fn {row['fn']}"
               f"  {row['seconds']}s" + ("  *best*" if row["best"] else ""))
+        if max_hours is not None and time.time() - train_start > max_hours * 3600:
+            print(f"time limit {max_hours} h reached, training stopped after epoch {epoch}")
+            break
     return history
 
 
@@ -139,3 +157,75 @@ def load_best(out_dir="runs/cnn_v1", device="cpu"):
     model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device))
     with open(out_dir / "history.json") as f:
         return model, json.load(f)
+
+
+# --- Hard negative fine-tuning -------------------------------------------------
+# Error analysis on val (21 Dec) showed: in 21 of 23 missed motors the motor is bright in the
+# heatmap, but another wrong spot is brighter. Because of this, places where the trained model
+# gives a wrong bright spot on TRAIN tomograms are found, and the model is trained a bit more
+# with patches cut at these places ("no motor here").
+# On val with 8-view TTA this raised F2 from 0.635 to 0.667 (fp 52 -> 20, tp 50 -> 48).
+def mine_hard_negatives(model, tomos, labels, volume_dir, patch=(32, 96, 96), per_tomo=5,
+                        min_prob=0.02, min_dist_A=1500.0, device="cpu"):
+    """Wrong bright spots of the model on the given (train) tomograms.
+
+    For every tomogram the heatmap is predicted (no TTA), local maxima are found, and the
+    per_tomo brightest ones that are farther than min_dist_A from every true motor are kept.
+    Returns {tomo_id: array (n, 3)} with small-volume coordinates (z, y, x)."""
+    out = {}
+    for row in tomos.itertuples():
+        vol, meta = data.load_downsampled(Path(volume_dir) / f"{row.tomo_id}.npz")
+        f = meta["factor"]
+        heat = models.predict_heatmap(model, models.normalize_volume(vol), patch=patch,
+                                      overlap=0.5, device=device)
+        peaks = np.argwhere((ndimage.maximum_filter(heat, size=5) == heat) & (heat >= min_prob))
+        peaks = peaks[np.argsort(-heat[tuple(peaks.T)])]
+        g = labels[(labels["tomo_id"] == row.tomo_id) & (labels["z"] >= 0)]
+        true = g[["z", "y", "x"]].to_numpy(dtype=float)
+        keep = []
+        for p in peaks:
+            orig = p * f + f // 2                     # same mapping as models.to_original
+            if len(true) and np.linalg.norm((true - orig) * row.voxel_spacing, axis=1).min() < min_dist_A:
+                continue
+            keep.append(p)
+            if len(keep) == per_tomo:
+                break
+        out[row.tomo_id] = np.array(keep, dtype=float).reshape(-1, 3)
+    return out
+
+
+class HardNegativePatchDataset(data.MotorPatchDataset):
+    """MotorPatchDataset, but hard_fraction of the items are cut around a hard negative
+    (a wrong bright spot of the model). The target is still the true heatmap of that crop,
+    so if a real motor is inside the crop it is still 1 there. The other items are the same
+    as MotorPatchDataset (pos_fraction of them centred on a motor, the rest random)."""
+
+    def __init__(self, labels, tomo_ids, volume_dir, hard_negatives, hard_fraction=0.3, **kwargs):
+        tomo_ids = list(tomo_ids)
+        super().__init__(labels, tomo_ids, volume_dir, **kwargs)
+        self.hard_fraction = hard_fraction
+        self.hard = [(t, c) for t, tomo_id in enumerate(tomo_ids)
+                     for c in hard_negatives.get(tomo_id, np.zeros((0, 3)))]
+
+    def sample(self, rng):
+        if not self.hard or rng.random() >= self.hard_fraction:
+            return super().sample(rng)
+        t, center = self.hard[int(rng.integers(len(self.hard)))]
+        vol = self.vols[t]
+        # margin of MotorPatchDataset keeps the spot away from the crop edge
+        corner = [self._corner(rng, s, p, center[i])
+                  for i, (s, p) in enumerate(zip(vol.shape, self.patch))]
+        (z0, y0, x0), (pz, py, px) = corner, self.patch
+        mean, std = self.stats[t]
+        x = (vol[z0:z0 + pz, y0:y0 + py, x0:x0 + px].astype(np.float32) - mean) / std
+        y = data.gaussian_heatmap(self.patch, self.motors[t] - np.array(corner), self.sigma)
+        if self.augment:                              # same augmentation as MotorPatchDataset
+            if rng.random() < 0.5:
+                x, y = x[:, ::-1], y[:, ::-1]
+            if rng.random() < 0.5:
+                x, y = x[:, :, ::-1], y[:, :, ::-1]
+            if py == px:
+                k = int(rng.integers(4))
+                x, y = np.rot90(x, k, axes=(1, 2)), np.rot90(y, k, axes=(1, 2))
+            x = x * rng.uniform(0.9, 1.1) + rng.uniform(-0.1, 0.1)
+        return np.ascontiguousarray(x, dtype=np.float32), np.ascontiguousarray(y, dtype=np.float32)
