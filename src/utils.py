@@ -97,7 +97,9 @@ def to_submission(predictions):
 # ---------------------------------------------------------------------------
 
 def apply_threshold(predictions, threshold, score_col="prob"):
-    """Rows whose score is below the threshold become "no motor" (-1)."""
+    """Rows whose score is below the threshold become "no motor" (-1).
+    Same idea as models.with_threshold, repeated here on purpose: the CNN code in
+    models.py needs torch, and utils.py should work without torch."""
     out = predictions.copy()
     out.loc[out[score_col] < threshold, ["z", "y", "x"]] = -1
     return out
