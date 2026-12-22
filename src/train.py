@@ -229,3 +229,36 @@ class HardNegativePatchDataset(data.MotorPatchDataset):
                 x, y = np.rot90(x, k, axes=(1, 2)), np.rot90(y, k, axes=(1, 2))
             x = x * rng.uniform(0.9, 1.1) + rng.uniform(-0.1, 0.1)
         return np.ascontiguousarray(x, dtype=np.float32), np.ascontiguousarray(y, dtype=np.float32)
+
+
+def merge_hard_negatives(old, new, min_gap=2, max_new=None):
+    """Next round of hard negative mining: the spots of the earlier rounds (old) are kept, so the
+    model does not go back to its old mistakes, and the new spots are added. A new spot that is
+    within min_gap small voxels (on every axis) of a spot already kept is not added again.
+    max_new: if given, at most this many new spots are added per tomogram (new is sorted from
+    brightest to dimmest by mine_hard_negatives, so the brightest ones are kept).
+    old, new: {tomo_id: array (n, 3)}. Returns the merged dict in the same form.
+    8x round 2 (min_gap 2): val F2 with 8-view TTA 0.667 -> 0.681, Kaggle private 0.287 -> 0.359.
+    4x rounds used min_gap 4 (same size in original voxels) and max_new 5."""
+    hard = {}
+    for k in set(old) | set(new):
+        kept = list(old.get(k, np.zeros((0, 3))))
+        added = 0
+        for p in new.get(k, np.zeros((0, 3))):
+            if max_new is not None and added == max_new:
+                break
+            if not any(np.abs(p - q).max() <= min_gap for q in kept):
+                kept.append(p)
+                added += 1
+        hard[k] = np.array(kept, dtype=float).reshape(-1, 3)
+    return hard
+
+
+def rescale_hard_negatives(hard, from_factor, to_factor):
+    """Hard negative spots found on one downsampled volume (e.g. 8x) are moved to another
+    downsampling (e.g. 4x): small coordinate -> original voxel (same as models.to_original)
+    -> small coordinate of the other volume (data.to_small).
+    The 4x model was trained from the start with the 8x round 2 spots moved like this."""
+    return {k: data.to_small(np.asarray(v, dtype=float).reshape(-1, 3) * from_factor + from_factor // 2,
+                             to_factor)
+            for k, v in hard.items()}
