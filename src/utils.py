@@ -11,6 +11,7 @@ Then F-beta with beta = 2 (recall weighs more than precision).
 """
 
 import numpy as np
+import pandas as pd
 from sklearn.model_selection import train_test_split
 
 THRESHOLD_ANGSTROM = 1000.0
@@ -86,3 +87,77 @@ def to_submission(predictions):
     out = predictions[["tomo_id", "z", "y", "x"]].copy()
     out.columns = ["tomo_id", "Motor axis 0", "Motor axis 1", "Motor axis 2"]
     return out
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2 evaluation (owner: Kaan)
+# Every model is scored on the same 130 validation tomograms (splits/val_ids.csv).
+# Predictions have one row per tomogram: tomo_id, z, y, x (original voxels, -1 = no motor)
+# and, for models with a score, a "prob" column (B2 and the CNN).
+# ---------------------------------------------------------------------------
+
+def apply_threshold(predictions, threshold, score_col="prob"):
+    """Rows whose score is below the threshold become "no motor" (-1).
+    Same idea as models.with_threshold, repeated here on purpose: the CNN code in
+    models.py needs torch, and utils.py should work without torch."""
+    out = predictions.copy()
+    out.loc[out[score_col] < threshold, ["z", "y", "x"]] = -1
+    return out
+
+
+def prediction_distances(labels, predictions):
+    """Distance in Angstrom from each tomogram's predicted point to its closest true motor.
+
+    One row per validation tomogram that has a motor: tomo_id and dist.
+    dist is NaN when the model said "no motor" (-1) for that tomogram.
+    """
+    motors = labels[labels["z"] >= 0]
+    preds = predictions.set_index("tomo_id")
+    rows = []
+    for tomo_id, group in motors.groupby("tomo_id"):
+        p = preds.loc[tomo_id, ["z", "y", "x"]].to_numpy(dtype=float)
+        if p[0] < 0:
+            # the model said "no motor": there is no distance, this tomogram counts as an FN
+            dist = np.nan
+        else:
+            true = group[["z", "y", "x"]].to_numpy(dtype=float)
+            # voxel -> Angstrom: voxel size differs per tomogram (6.5-19.7 Å), so distances must be in Å
+            # .min(): the closest true motor counts, so in a tomogram with 2+ motors hitting any one is enough
+            dist = np.linalg.norm((true - p) * group["voxel_spacing"].iloc[0], axis=1).min()
+        rows.append({"tomo_id": tomo_id, "dist": dist})
+    return pd.DataFrame(rows)
+
+
+def evaluate(labels, predictions, threshold=THRESHOLD_ANGSTROM):
+    """One row of the results table: F2, precision, recall, TP / FP / FN and how many
+    motor tomograms have the prediction within 1000 Å and within 2000 Å."""
+    f2, c = score(labels, predictions, threshold=threshold, return_counts=True)
+    precision = c["tp"] / (c["tp"] + c["fp"]) if c["tp"] + c["fp"] else 0.0
+    recall = c["tp"] / (c["tp"] + c["fn"]) if c["tp"] + c["fn"] else 0.0
+    dist = prediction_distances(labels, predictions)["dist"]
+    # one prediction per tomogram and score() calls it a TP when dist <= 1000 Å,
+    # so within_1000 always equals tp (kept as a sanity check); within_2000 shows near misses
+    return {"F2": round(f2, 4), "precision": round(precision, 3), "recall": round(recall, 3),
+            **c, "within_1000": int((dist <= 1000).sum()), "within_2000": int((dist <= 2000).sum()),
+            "motor_tomos": len(dist)}
+
+
+def results_table(labels, named_predictions):
+    """evaluate() for several models: {"B0": preds, "B1": preds, ...} -> one row per model."""
+    rows = [evaluate(labels, p) for p in named_predictions.values()]
+    return pd.DataFrame(rows, index=list(named_predictions))
+
+
+def threshold_curve(labels, predictions, score_col="prob", thresholds=None):
+    """F2, precision and recall for many thresholds on the model's score.
+
+    By default every distinct score is tried (plus 0), because the result only changes
+    when the threshold passes one of them. Below the threshold the model says "no motor".
+    """
+    if thresholds is None:
+        thresholds = np.unique(np.concatenate([[0.0], predictions[score_col].to_numpy()]))
+    rows = []
+    for t in thresholds:
+        row = evaluate(labels, apply_threshold(predictions, t, score_col))
+        rows.append({"threshold": float(t), **row})
+    return pd.DataFrame(rows)
