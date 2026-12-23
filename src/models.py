@@ -391,7 +391,7 @@ def predict_heatmap(model, vol, patch=(32, 96, 96), overlap=0.5, batch_size=4, d
 
 # The 8 turns/mirrors of the y-x plane: (k, mirror) = mirror x first if mirror, then turn
 # k * 90 degrees. Training saw exactly these (data.MotorPatchDataset flips y/x and turns
-# 90 degrees), z is never changed (tilt axis). The first one is "no change".
+# 90 degrees), z is never changed (beam direction). The first one is "no change".
 TTA_TRANSFORMS = [(k, mirror) for k in range(4) for mirror in (False, True)]
 
 
