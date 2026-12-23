@@ -21,8 +21,10 @@ How to use:
   2. Add Input -> Your Work -> Notebooks: only the training notebook of the model
      (e.g. "group10-cnn-4x-hardneg2-train", kaggle/train_cnn_4x.py). It has <MODEL_DIR>/best.pt,
      history.json, threshold_tta8.json, src/ and the val CSV.
-  3. MODEL_DIR and VAL_CSV are set for the model (4x-hn: "cnn_4x_hardneg" /
-     "val_preds_4x_hardneg_tta8.csv"), and THRESHOLD is set to the full number in threshold_tta8.json.
+  3. MODEL_DIR, VAL_CSV and THRESHOLD below are set for the final model (4x-hn). For another
+     model they are changed (4x-hn2: "cnn_4x_hardneg2" / "val_preds_4x_hardneg2_tta8.csv"),
+     and THRESHOLD is set to the full number in its threshold_tta8.json.
+     The final model gave Kaggle private 0.436 / public 0.427 with this file.
   4. This whole file is pasted into one cell and Run All is done. The "devices" line must show
      2 GPUs and every "check" line must end with OK.
   5. "Save Version" -> "Save & Run All (Commit)", after that Output -> "Submit" (late submission)
@@ -42,9 +44,9 @@ import pandas as pd
 
 INPUT = Path("/kaggle/input")
 OUT = Path("/kaggle/working/submission.csv")
-MODEL_DIR = "cnn_4x_hardneg2"                   # output folder of the training notebook
-VAL_CSV = "val_preds_4x_hardneg2_tta8.csv"      # val predictions of the same notebook
-THRESHOLD = None                                # full number of "+ TTA8 ... threshold" in the training log (compared with threshold_tta8.json)
+MODEL_DIR = "cnn_4x_hardneg"                    # output folder of the training notebook (final model, 4x-hn)
+VAL_CSV = "val_preds_4x_hardneg_tta8.csv"       # val predictions of the same notebook
+THRESHOLD = 0.137479268014431                   # full number of "+ TTA8 ... threshold" in the training log (compared with threshold_tta8.json)
 FACTOR, N_TTA, OVERLAP, BATCH = 4, 8, 0.5, 4    # the threshold was measured with these settings; do not change
 N_CHECK = 3
 RERUN = bool(os.environ.get("KAGGLE_IS_COMPETITION_RERUN"))     # is this the hidden run after Submit

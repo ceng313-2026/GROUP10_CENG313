@@ -24,6 +24,9 @@ Validation results (130 val tomograms, splits/val_ids.csv):
   4x-hn   best epoch 9   F2 0.776 (no TTA)   8-view TTA F2 0.810  threshold 0.1375
   4x-hn2  best epoch 10  F2 0.847 (no TTA)   8-view TTA F2 0.864  threshold 0.2165
   (8x hard negative round 2 model, for comparison: 8-view TTA F2 0.681)
+Kaggle (private / public, 8-view TTA): 4x 0.325 / 0.292, 4x-hn 0.436 / 0.427,
+4x-hn2 0.420 / 0.413 (8x round 2: 0.359 / 0.316). 4x-hn has the best Kaggle score, so it is
+the final model, even if 4x-hn2 is better on val.
 
 How to use:
   1. Kaggle -> New Notebook, the name in the table above is given.

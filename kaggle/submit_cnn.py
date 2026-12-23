@@ -2,10 +2,12 @@
 
 How to use:
   1. Train the model (src/train.py). It writes runs/<name>/best.pt and history.json.
-  2. Make a Kaggle Dataset "group10-motor-cnn-weights" that holds, at its top level:
+  2. Make a Kaggle Dataset "group10-motor-cnn-weights" that holds (at its top level or in one folder):
          best.pt          the trained weights
          history.json     the training history (the threshold is read from it)
          src/             a copy of our repository's src/ folder (same commit as the training)
+     For the final model this folder is cnn_4x_hardneg/ (output of kaggle/train_cnn_4x.py,
+     STAGE "4x-hn").
      The submission notebook has no internet and cannot clone the repository, so the model
      code travels with the weights. This also guarantees the code matches the weights.
   3. Kaggle -> competition page -> Code -> New Notebook
@@ -16,11 +18,16 @@ How to use:
   5. "Save Version" -> "Save & Run All (Commit)"
   6. When the run finishes: notebook's Output tab -> "Submit" (late submission)
 
-Steps: downsample each test tomogram 8x with the same function as the training data
+Steps: downsample each test tomogram FACTOR times with the same function as the training data
 (src/data.py downsample_tomogram), normalize it, predict the heatmap with overlapping
 windows (averaged over 8 turned/mirrored views, models.predict_heatmap_tta), take the
 brightest point, map it back to original voxels, and write
 "no motor" (-1) when the peak is below the threshold chosen on validation.
+
+Time: with the final 4x model one test tomogram takes about 25 s on one GPU, so the hidden
+test run (about 900 tomograms) took about 10.5 hours with this file. This is near the 12 hour
+limit of Kaggle. Because of this the final submission was done with kaggle/submit_cnn_2gpu.py
+(same calculation with 2 GPUs, same submission).
 """
 
 import json
@@ -33,14 +40,16 @@ import pandas as pd
 
 INPUT = Path("/kaggle/input")
 OUT = Path("/kaggle/working/submission.csv")
-FACTOR = 8            # must match the training data (group10-byu-downsampled-8x)
+FACTOR = 4            # must match the training data (4x for the final model, 8 for the 8x models)
 OVERLAP = 0.5         # window overlap in predict_heatmap
 THRESHOLD = None      # None: read it from history.json (best epoch); or set a number
 N_TTA = 8             # views averaged by models.predict_heatmap_tta (1 = no TTA)
 # history.json's threshold was chosen WITHOUT TTA. Averaging 8 views lowers the peaks,
-# so with TTA we use the threshold chosen on the 130 validation tomograms with 8 views
-# (val F2 0.635 vs 0.580 without TTA, same weights).
-THRESHOLD_TTA8 = 0.033310554921627
+# so with TTA we use the threshold chosen on the 130 validation tomograms with 8 views.
+# This threshold is for the final model (4x, hard negative round 1, epoch 9, threshold_tta8.json):
+# val F2 0.810 with TTA (0.776 without TTA), Kaggle private 0.436 / public 0.427.
+# For the first CNN v1 weights (8x) it was 0.033310554921627 (val F2 0.635).
+THRESHOLD_TTA8 = 0.137479268014431
 
 
 # ---------------------------------------------------------------------------
