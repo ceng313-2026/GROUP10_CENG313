@@ -192,7 +192,7 @@ class MotorPatchDataset(_TorchDataset):
     margin     : a motor in a positive patch is at least this many voxels from the patch edge
     augment    : random flips in y and x, a 90 degree turn in the y-x plane (square patches),
                  and a small brightness/contrast change. The cell has no "up" in the y-x plane,
-                 so these make the same motor look new; z is not flipped, it is the tilt axis.
+                 so these make the same motor look new; z is not flipped (beam direction, lower resolution).
 
     All volumes are loaded once and kept as uint8 (the whole training set is about 0.3 GB at 8x).
     Randomness comes from torch's generator, so train.set_seed makes runs repeatable and every
