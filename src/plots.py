@@ -1,4 +1,4 @@
-"""EDA plotting helpers.
+"""EDA and evaluation plotting helpers.
 
 Owner: EDA member.
 
@@ -177,3 +177,104 @@ def intensity_histograms(examples, ax=None):
     ax.set_title("Intensity distribution of the example slices")
     ax.legend()
     return ax
+
+# ---------------------------------------------------------------------------
+# Assignment 2: evaluation plots (owner: Kaan)
+# Inputs come from src/utils.py: threshold_curve() and prediction_distances().
+# Each model keeps the same color in every plot.
+# ---------------------------------------------------------------------------
+
+MODEL_COLORS = {"B1": "#257de0", "B2": "#f47230", "CNN": "#00b894"}
+
+
+def _row_at(curve, threshold):
+    """Row of a threshold_curve() table that is in effect for this threshold.
+
+    Predictions with prob < threshold become "no motor", so the result is the same as
+    for the smallest tried threshold that is >= this one."""
+    later = curve[curve["threshold"] >= threshold]
+    return later.iloc[0] if len(later) else curve.iloc[-1]
+
+
+def _threshold_text(threshold):
+    return "no threshold" if threshold == 0 else f"threshold {threshold:.3f}"
+
+
+def threshold_f2(curves, chosen=None, ax=None):
+    """F2 on validation against the threshold on the model score, one line per model.
+
+    curves: {"B2": utils.threshold_curve(...), "CNN": ...}
+    chosen: {"CNN": 0.137, ...} marks the threshold each model really uses.
+    """
+    ax = ax or plt.gca()
+    chosen = chosen or {}
+    for name, curve in curves.items():
+        color = MODEL_COLORS.get(name)
+        # the F2 of a tried threshold holds for every threshold just below it -> step "pre"
+        ax.step(curve["threshold"], curve["F2"], where="pre", color=color, linewidth=2, label=name)
+        if name in chosen:
+            row = _row_at(curve, chosen[name])
+            ax.plot(chosen[name], row["F2"], "o", color=color, markersize=9, markeredgecolor="white")
+            ax.annotate(f"{name}: F2 {row['F2']:.3f} ({_threshold_text(chosen[name])})",
+                        (chosen[name], row["F2"]), xytext=(10, 8), textcoords="offset points")
+    ax.set_xlabel("Threshold on the model score (prob)")
+    ax.set_ylabel("F2 on validation")
+    ax.set_ylim(0, 1)
+    ax.set_title("F2 for every threshold (130 validation tomograms)")
+    ax.legend()
+    return ax
+
+
+def precision_recall(curves, chosen=None, ax=None):
+    """Precision against recall for every threshold, one line per model.
+
+    Recall counts only predictions within 1000 Å, so it can stay below 1 even at
+    threshold 0: a motor that is found in the wrong place is still a miss.
+    """
+    ax = ax or plt.gca()
+    chosen = chosen or {}
+    for name, curve in curves.items():
+        color = MODEL_COLORS.get(name)
+        ax.plot(curve["recall"], curve["precision"], color=color, linewidth=2, label=name)
+        if name in chosen:
+            row = _row_at(curve, chosen[name])
+            ax.plot(row["recall"], row["precision"], "o", color=color, markersize=9, markeredgecolor="white")
+            right_side = row["recall"] > 0.5  # keep the label inside the plot
+            ax.annotate(f"{name} ({_threshold_text(chosen[name])})", (row["recall"], row["precision"]),
+                        xytext=(-10, -18) if right_side else (10, -4), textcoords="offset points",
+                        ha="right" if right_side else "left")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.05)
+    ax.set_xlabel("Recall (motors found within 1000 Å)")
+    ax.set_ylabel("Precision")
+    ax.set_title("Precision and recall for every threshold")
+    ax.legend(loc="lower right")
+    return ax
+
+
+def distance_histograms(distances, threshold=1000):
+    """Histogram of the distance from each prediction to the closest true motor, one panel per model.
+
+    distances: {"B1": utils.prediction_distances(...), ...} (motor tomograms only).
+    The x axis is logarithmic, because the distances go from ~30 Å to ~10000 Å.
+    """
+    fig, axes = plt.subplots(1, len(distances), figsize=(5 * len(distances), 3.8),
+                             sharex=True, sharey=True, squeeze=False)
+    bins = np.logspace(1, np.log10(20000), 31)  # 10 Å ... 20000 Å
+    for ax, (name, table) in zip(axes[0], distances.items()):
+        dist = table["dist"].dropna()
+        no_motor = table["dist"].isna().sum()  # the model said "no motor"
+        ax.hist(dist.clip(upper=bins[-1]), bins=bins, color=MODEL_COLORS.get(name))
+        ax.axvline(threshold, color="#191919", linestyle="--", linewidth=1)
+        ax.set_xscale("log")
+        title = f"{name}: {(dist <= threshold).sum()} of {len(table)} within {threshold} Å"
+        if no_motor:
+            title += f"\n({no_motor} predicted as no motor)"
+        ax.set_title(title)
+        ax.set_xlabel("Distance to the closest motor (Å)")
+    top = axes[0][0].get_ylim()[1]
+    for ax in axes[0]:
+        ax.text(threshold * 1.12, top * 0.95, f"{threshold} Å", va="top", fontsize=9)
+    axes[0][0].set_ylabel("Motor tomograms")
+    fig.tight_layout()
+    return fig
