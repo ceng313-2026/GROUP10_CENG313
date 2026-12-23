@@ -260,3 +260,200 @@ def with_threshold(predictions, threshold):
     low = out["prob"] < threshold
     out.loc[low, ["z", "y", "x"]] = -1
     return out
+
+# ---------------------------------------------------------------------------
+# Assignment 2: small 3D U-Net that predicts a motor "heatmap"
+# ---------------------------------------------------------------------------
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class ConvBlock3d(nn.Module):
+    """Two 3x3x3 convolutions, each followed by normalization and ReLU.
+    padding=1 keeps the size the same, so only the number of channels changes."""
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class UNet3D(nn.Module):
+    """Small 3D U-Net with 3 levels (16-32-64 channels).
+
+    Input : (batch, 1, z, y, x)  normalized volume patch
+    Output: (batch, 1, z, y, x)  logits; torch.sigmoid(output) is the heatmap (0..1).
+    The highest point of the heatmap is the motor position,
+    its value is the confidence that there is a motor.
+
+    Down path: size / 2 at each level, so the model sees a wider area.
+    Up path:   size * 2 at each level, and we add the matching down-path features
+               (skip connection) so the fine position details are not lost.
+    """
+
+    def __init__(self, in_ch=1, channels=(16, 32, 64)):
+        super().__init__()
+        c1, c2, c3 = channels
+        self.enc1 = ConvBlock3d(in_ch, c1)           # full size
+        self.enc2 = ConvBlock3d(c1, c2)              # 1/2 size
+        self.bottom = ConvBlock3d(c2, c3)            # 1/4 size
+        self.pool = nn.MaxPool3d(2)
+        self.up2 = nn.ConvTranspose3d(c3, c2, kernel_size=2, stride=2)
+        self.dec2 = ConvBlock3d(c2 + c2, c2)
+        self.up1 = nn.ConvTranspose3d(c2, c1, kernel_size=2, stride=2)
+        self.dec1 = ConvBlock3d(c1 + c1, c1)
+        self.head = nn.Conv3d(c1, 1, kernel_size=1)
+        # Motors are rare, so start the output near 0 (sigmoid(-4) ~ 0.02).
+        nn.init.constant_(self.head.bias, -4.0)
+
+    def forward(self, x):
+        # Each side must be divisible by 4 (two poolings). Pad if needed, crop at the end.
+        z, y, w = x.shape[-3:]
+        pad = [(-s) % 4 for s in (w, y, z)]
+        x = F.pad(x, (0, pad[0], 0, pad[1], 0, pad[2]))
+
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        b = self.bottom(self.pool(e2))
+        d2 = self.dec2(torch.cat([self.up2(b), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
+        out = self.head(d1)
+        return out[..., :z, :y, :w]
+
+
+def count_parameters(model):
+    """Number of trainable numbers (weights) in the model."""
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2: whole-volume prediction with overlapping windows
+# ---------------------------------------------------------------------------
+
+def window_starts(size, patch, step):
+    """Start positions of the windows on one axis.
+    Windows go from 0 with the given step; the last one always touches the end,
+    so no part of the volume is left out."""
+    if size <= patch:
+        return [0]
+    starts = list(range(0, size - patch + 1, step))
+    if starts[-1] != size - patch:
+        starts.append(size - patch)
+    return starts
+
+
+@torch.no_grad()
+def predict_heatmap(model, vol, patch=(32, 96, 96), overlap=0.5, batch_size=4, device="cpu"):
+    """Run the model on the whole (normalized) volume and return a heatmap (0..1)
+    with the same shape as the volume.
+
+    The model is trained on patches, so we cut the volume into overlapping windows,
+    predict each window and put the results back. Where windows overlap we take
+    the average, so the edges of one window are helped by its neighbours."""
+    model.eval()
+    vol = torch.as_tensor(vol, dtype=torch.float32)
+    # if the volume is smaller than the patch on an axis, pad it with zeros
+    pad = [max(p - s, 0) for s, p in zip(vol.shape, patch)]
+    vol = F.pad(vol, (0, pad[2], 0, pad[1], 0, pad[0]))
+    shape = vol.shape
+
+    heat = torch.zeros(shape)
+    count = torch.zeros(shape)
+    steps = [max(int(p * (1 - overlap)), 1) for p in patch]
+    corners = [(z, y, x)
+               for z in window_starts(shape[0], patch[0], steps[0])
+               for y in window_starts(shape[1], patch[1], steps[1])
+               for x in window_starts(shape[2], patch[2], steps[2])]
+
+    pz, py, px = patch
+    for i in range(0, len(corners), batch_size):
+        group = corners[i:i + batch_size]
+        x_in = torch.stack([vol[z:z + pz, y:y + py, x:x + px] for z, y, x in group])
+        out = torch.sigmoid(model(x_in[:, None].to(device)))[:, 0].cpu()
+        for (z, y, x), o in zip(group, out):
+            heat[z:z + pz, y:y + py, x:x + px] += o
+            count[z:z + pz, y:y + py, x:x + px] += 1
+
+    heat = heat / count
+    # remove the zero padding again
+    return heat[:shape[0] - pad[0], :shape[1] - pad[1], :shape[2] - pad[2]].numpy()
+
+
+# The 8 turns/mirrors of the y-x plane: (k, mirror) = mirror x first if mirror, then turn
+# k * 90 degrees. Training saw exactly these (data.MotorPatchDataset flips y/x and turns
+# 90 degrees), z is never changed (tilt axis). The first one is "no change".
+TTA_TRANSFORMS = [(k, mirror) for k in range(4) for mirror in (False, True)]
+
+
+def predict_heatmap_tta(model, vol, n_tta=8, **kwargs):
+    """Test-time augmentation: predict the volume turned/mirrored in n_tta ways (1, 4 or 8),
+    turn every heatmap back and return their average.
+
+    A real motor is found at the same place in every view, a bright noise spot usually not,
+    so the average keeps the motor and smooths the noise. On our 130 validation tomograms
+    8 views raised F2 from 0.580 to 0.635 (same weights). n_tta=1 is predict_heatmap.
+    kwargs go to predict_heatmap (patch, overlap, batch_size, device)."""
+    views = {1: TTA_TRANSFORMS[:1],
+             4: [(0, False), (0, True), (2, False), (2, True)],   # mirror y, x, both
+             8: TTA_TRANSFORMS}[n_tta]
+    total = None
+    for k, mirror in views:
+        v = vol[:, :, ::-1] if mirror else vol
+        heat = predict_heatmap(model, np.ascontiguousarray(np.rot90(v, k, axes=(1, 2))), **kwargs)
+        heat = np.rot90(heat, -k, axes=(1, 2))
+        heat = heat[:, :, ::-1] if mirror else heat
+        total = heat if total is None else total + heat
+    return np.ascontiguousarray(total / len(views))
+
+
+def find_peak(heat):
+    """Brightest point of the heatmap: its position (z, y, x) and its value.
+    The value is our confidence that there is a motor."""
+    k = int(np.argmax(heat))
+    z, y, x = np.unravel_index(k, heat.shape)
+    return (int(z), int(y), int(x)), float(heat[z, y, x])
+
+
+def to_original(z, y, x, factor):
+    """Small-volume voxel -> original voxel: * factor + factor // 2
+    (the center of the factor x factor x factor block, same as B2)."""
+    return tuple(int(c * factor + factor // 2) for c in (z, y, x))
+
+
+class HeatmapCNN:
+    """Wraps a trained UNet3D with the same predict() interface as B0/B1/B2.
+
+    predict(tomos) returns tomo_id, z, y, x (ORIGINAL voxels) and prob (peak value).
+    Use with_threshold() to turn low-prob rows into "no motor" (-1).
+    n_tta: 1 (training-time validation) or 8 views (predict_heatmap_tta). The threshold
+    must be chosen with the same n_tta, because averaging lowers the peak values.
+    Training is done in src/train.py, not here."""
+
+    def __init__(self, model, volume_dir, patch=(32, 96, 96), overlap=0.5,
+                 batch_size=4, device="cpu", n_tta=1):
+        self.model = model.to(device)
+        self.volume_dir = Path(volume_dir)
+        self.patch, self.overlap = patch, overlap
+        self.batch_size, self.device, self.n_tta = batch_size, device, n_tta
+
+    def predict(self, tomos):
+        rows = []
+        for tomo_id in tomos["tomo_id"]:
+            vol, meta = data.load_downsampled(self.volume_dir / f"{tomo_id}.npz")
+            heat = predict_heatmap_tta(self.model, normalize_volume(vol), self.n_tta,
+                                       patch=self.patch, overlap=self.overlap,
+                                       batch_size=self.batch_size, device=self.device)
+            (z, y, x), p = find_peak(heat)
+            z, y, x = to_original(z, y, x, meta["factor"])
+            rows.append({"tomo_id": tomo_id, "z": z, "y": y, "x": x, "prob": p})
+        return pd.DataFrame(rows)
