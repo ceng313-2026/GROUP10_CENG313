@@ -40,7 +40,7 @@ How to use:
        "4x-hn2" : + group10-cnn-4x-hardneg-train  (cnn_4x_hardneg/best.pt, hard_negatives_4x.json)
   3. STAGE below is set, this whole file is pasted into one cell and run. When the first lines
      look fine ("4x-hn" and "4x-hn2": the control line), the run is stopped and
-     "Save Version" -> "Save & Run All (Commit)" is done. "4x" takes about 8 hours, the
+     "Save Version" -> "Save & Run All (Commit)" is done. "4x" takes about 7.5 hours, the
      others about 4 hours.
   4. Output in /kaggle/working:
        <out>/best.pt, history.json, threshold_tta8.json, src/   ready for kaggle/submit_cnn.py

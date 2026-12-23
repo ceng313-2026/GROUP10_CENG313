@@ -25,8 +25,8 @@ windows (averaged over 8 turned/mirrored views, models.predict_heatmap_tta), tak
 brightest point, map it back to original voxels, and write
 "no motor" (-1) when the peak is below the threshold chosen on validation.
 
-Time: with the final 4x model one test tomogram takes about 25 s on one GPU, so the hidden
-test run (about 900 tomograms) took about 10.5 hours with this file. This is near the 12 hour
+Time: with a 4x model the hidden test run (about 900 tomograms) took about 10.5 hours with
+this file on one GPU. This is near the 12 hour
 limit of Kaggle. Because of this the final submission was done with kaggle/submit_cnn_2gpu.py
 (same calculation with 2 GPUs, same submission).
 """

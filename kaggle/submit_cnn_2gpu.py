@@ -2,8 +2,8 @@
 
 Owner: Salih (model and training).
 
-kaggle/submit_cnn.py uses only one GPU. With the 4x model and 8-view TTA one test tomogram
-takes about 25 s on the GPU, so the hidden test run (about 900 tomograms) takes 6-7 hours.
+kaggle/submit_cnn.py uses only one GPU. With a 4x model and 8-view TTA the hidden test run
+(about 900 tomograms) took about 10.5 hours on one GPU, so it is near the 12 hour limit.
 This file does the same calculation, only 2 GPUs predict different tomograms at the same time.
 Every tomogram is predicted the same as submit_cnn.py (same model, 8 TTA views, overlap 0.5,
 batch 4, same threshold), and the JPEGs are read in parallel with all CPU cores like there.

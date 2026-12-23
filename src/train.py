@@ -6,7 +6,7 @@ The loop does not know how patches are made. It takes any PyTorch Dataset whose
 items are (patch, target):
     patch  : float tensor (1, z, y, x), normalized volume patch (models.normalize_volume)
     target : float tensor (1, z, y, x), Gaussian heatmap, 1 at a motor center, 0 far away
-Yasin's Dataset in src/data.py will give exactly this.
+Yasin's Dataset in src/data.py (MotorPatchDataset) gives exactly this.
 
 After every epoch the model predicts all validation tomograms with the sliding
 window (models.HeatmapCNN), we pick the threshold with the best F2 (utils.score),
