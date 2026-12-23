@@ -2,7 +2,8 @@
 
 How to use:
   1. Train the model (src/train.py). It writes runs/<name>/best.pt and history.json.
-  2. Make a Kaggle Dataset "group10-motor-cnn-weights" that holds (at its top level or in one folder):
+  2. Make a Kaggle Dataset (ours: "group10-cnn-4x-hardneg-weights") that holds (at its top level
+     or in one folder):
          best.pt          the trained weights
          history.json     the training history (the threshold is read from it)
          src/             a copy of our repository's src/ folder (same commit as the training)
@@ -12,7 +13,7 @@ How to use:
      code travels with the weights. This also guarantees the code matches the weights.
   3. Kaggle -> competition page -> Code -> New Notebook
      Settings: Internet OFF (required for this code competition), Accelerator GPU T4
-     Add Input -> Your Work / Datasets -> "group10-motor-cnn-weights"
+     Add Input -> Your Work / Datasets -> "group10-cnn-4x-hardneg-weights"
      (the competition data is already there)
   4. Paste this whole file into one cell and Run All
   5. "Save Version" -> "Save & Run All (Commit)"
