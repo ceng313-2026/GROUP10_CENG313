@@ -8,6 +8,7 @@ Keep each figure in its own function so the notebook only calls it, e.g.
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 from pathlib import Path
 
 
@@ -277,4 +278,66 @@ def distance_histograms(distances, threshold=1000):
         ax.text(threshold * 1.12, top * 0.95, f"{threshold} Å", va="top", fontsize=9)
     axes[0][0].set_ylabel("Motor tomograms")
     fig.tight_layout()
+    return fig
+
+OUTCOME_COLORS = {"found": "#00b894", "wrong place": "#f47230", "said no motor": "#257de0"}
+
+
+def error_breakdown(errors):
+    """Found and missed motors by voxel spacing, number of motors and distance to the side border.
+
+    errors: utils.error_table(...); only tomograms with a motor are drawn.
+    """
+    m = errors[errors["has_motor"]]
+    groups = {
+        "Voxel spacing (Å)": m["voxel_spacing"].round(0).astype(int),
+        "Motors in the tomogram": m["n_motors"],
+        "Distance of the motor to the side border\n(fraction of the side)":
+            pd.cut(m["border"], [0, 0.1, 0.2, 0.3, 0.5], labels=["0-0.1", "0.1-0.2", "0.2-0.3", "0.3-0.5"]),
+    }
+    fig, axes = plt.subplots(1, len(groups), figsize=(15, 4.2), sharey=True)
+    for ax, (title, key) in zip(axes, groups.items()):
+        counts = pd.crosstab(key, m["outcome"]).reindex(columns=list(OUTCOME_COLORS), fill_value=0)
+        x, bottom = np.arange(len(counts)), np.zeros(len(counts))
+        for name, color in OUTCOME_COLORS.items():
+            ax.bar(x, counts[name], 0.6, bottom=bottom, color=color, edgecolor="white", linewidth=1.5, label=name)
+            bottom += counts[name].to_numpy()
+        for i, (found, total) in enumerate(zip(counts["found"], bottom)):
+            ax.text(i, total + 0.8, f"{found} of {total:.0f}", ha="center")
+        ax.set_xticks(x, counts.index)
+        ax.set_xlabel(title)
+        ax.set_ylim(0, 75)
+    axes[0].set_ylabel("Motor tomograms")
+    axes[0].legend(title="Prediction", loc="upper right")
+    fig.suptitle("Where the final model finds and misses the motor (label: found of all)")
+    fig.tight_layout()
+    return fig
+
+
+def heatmap_examples(examples):
+    """One column per tomogram: the slice of the predicted peak (top) and the heatmap on it (bottom).
+
+    examples: list of dicts with title, vol, heat, peak (z, y, x) and motors (n, 3), all in small voxels.
+    The true motors are drawn on the peak slice, and their own slice is written next to them.
+    """
+    fig, axes = plt.subplots(2, len(examples), figsize=(4 * len(examples), 8.6),
+                             squeeze=False, layout="constrained")
+    for col, e in enumerate(examples):
+        z, y, x = e["peak"]
+        img = e["vol"][z]
+        low, high = np.percentile(img, [1, 99])
+        for ax in axes[:, col]:
+            ax.imshow(img, cmap="gray", vmin=low, vmax=high)
+            ax.plot(x, y, "o", ms=16, mfc="none", mec="#f47230", mew=2, label="predicted peak")
+            for i, (mz, my, mx) in enumerate(e["motors"]):
+                ax.plot(mx, my, "s", ms=16, mfc="none", mec="#19c3ff", mew=2, label="true motor" if i == 0 else None)
+                ax.annotate(f"z={mz:.0f}", (mx, my), xytext=(0, 13), textcoords="offset points",
+                            color="#19c3ff", ha="center")
+            ax.set_axis_off()
+        # the heatmap is shown as its maximum over all slices, so a motor in another slice is visible too
+        im = axes[1, col].imshow(e["heat"].max(axis=0), cmap="magma", vmin=0, vmax=0.5, alpha=0.75)
+        axes[0, col].set_title(f"{e['title']}\npeak slice z={z}", fontsize=10)
+        axes[1, col].set_title("heatmap (max over all slices)", fontsize=10)
+    axes[0, 0].legend(loc="lower left", fontsize=8)
+    fig.colorbar(im, ax=axes[1, :], shrink=0.7, label="heatmap value")
     return fig
