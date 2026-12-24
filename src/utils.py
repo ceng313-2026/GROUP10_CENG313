@@ -161,3 +161,28 @@ def threshold_curve(labels, predictions, score_col="prob", thresholds=None):
         row = evaluate(labels, apply_threshold(predictions, t, score_col))
         rows.append({"threshold": float(t), **row})
     return pd.DataFrame(rows)
+
+def error_table(labels, tomos, predictions, threshold):
+    """One row per tomogram that says what happened to its prediction.
+
+    predictions: raw model output with "prob" (no threshold applied).
+    outcome: "found" (TP), "wrong place" (FN), "said no motor" (FN),
+             "false alarm" (FP) or "correct: no motor" (TN).
+    peak_dist: distance in Å from the peak to the closest true motor, also for "said no motor".
+    """
+    table = tomos.merge(predictions[["tomo_id", "prob"]], on="tomo_id")
+    peak = prediction_distances(labels, predictions).rename(columns={"dist": "peak_dist"})
+    table = table.merge(peak, on="tomo_id", how="left")
+
+    says_motor = table["prob"] >= threshold
+    near = table["peak_dist"] <= THRESHOLD_ANGSTROM
+    table["outcome"] = np.select(
+        [table["has_motor"] & ~says_motor, table["has_motor"] & near, table["has_motor"], says_motor],
+        ["said no motor", "found", "wrong place", "false alarm"], default="correct: no motor")
+
+    # distance of the motor to the closest side border (y or x), as a fraction of the side: 0 = border, 0.5 = middle
+    motors = labels[labels["z"] >= 0]
+    ry, rx = motors["y"] / motors["shape_y"], motors["x"] / motors["shape_x"]
+    border = np.minimum(np.minimum(ry, 1 - ry), np.minimum(rx, 1 - rx))
+    table["border"] = table["tomo_id"].map(border.groupby(motors["tomo_id"]).min())
+    return table
