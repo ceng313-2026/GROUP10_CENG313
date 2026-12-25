@@ -120,7 +120,7 @@ The data is not committed (`data/` is in `.gitignore`). You need a Kaggle accoun
 
 1. Open `assignment2_solution.ipynb` in Google Colab: [open in Colab](https://colab.research.google.com/github/ceng313-2026/GROUP10_CENG313/blob/main/assignment2_solution.ipynb). A GPU runtime is faster (Runtime → Change runtime type → T4 GPU), a CPU also works.
 2. "Run all", and upload your `kaggle.json` when the download cell asks for it.
-3. Training is skipped by default (`TRAIN = False`): the trained weights are downloaded, and one to three validation tomograms are predicted again to check them against the saved predictions. The full training is in `kaggle/train_cnn_4x.py`.
+3. Training is skipped by default (`TRAIN = False`): the trained weights are downloaded, and one to three validation tomograms are predicted again to check them against the saved predictions. Section 9 predicts four more for the heatmap images (about 2 minutes on a GPU, about 12 on a CPU). The full training is in `kaggle/train_cnn_4x.py`.
 
 ### Assignment 1 (EDA and baselines)
 
@@ -142,7 +142,7 @@ GROUP10_CENG313/
 ├── src/
 │   ├── data.py      # loading and downsampling tomograms, 3D training crops
 │   ├── plots.py     # EDA plotting helpers
-│   ├── utils.py     # F2 metric, validation split, results table, threshold curve
+│   ├── utils.py     # F2 metric, validation split, results table, error table
 │   ├── models.py    # baselines B0, B1, B2; 3D U-Net and its prediction
 │   └── train.py     # CNN training, threshold choice, hard negatives
 ├── kaggle/          # scripts run as Kaggle notebooks
@@ -157,7 +157,7 @@ GROUP10_CENG313/
 ├── tests/test_utils.py       # hand-checked test of the F2 metric
 ├── submissions/              # screenshots of our Kaggle submission scores
 ├── data/                     # downloaded data, NOT committed (see .gitignore)
-└── notebooks/drafts/         # each member's working notebooks (kaan_eda, kaan_eval, salih_baseline, salih_cnn)
+└── notebooks/drafts/         # each member's working notebooks (kaan_eda, kaan_eval, kaan_error_analysis, salih_baseline, salih_cnn)
 ```
 
 ## Team
@@ -197,3 +197,7 @@ GROUP10_CENG313/
 | 2026-12-22 | Salih  | 4x model and its hard negative rounds (`kaggle/train_cnn_4x.py`), 2 GPU submission (`kaggle/submit_cnn_2gpu.py`) |
 | 2026-12-23 | Salih  | Final model frozen (4x, hard negative round 1), results files and CNN draft notebook |
 | 2026-12-23 | Yasin  | Merged the final model into `assignment2_solution.ipynb`, README for Assignment 2 |
+| 2026-12-23 | Kaan   | Evaluation plots: threshold–F2, precision–recall and distance histograms (`src/plots.py`) |
+| 2026-12-23 | Salih  | Augmentation on / off experiment, corrections in the CNN texts |
+| 2026-12-24 | Kaan   | Interpretation of the results and error analysis of the final model (`notebooks/drafts/kaan_error_analysis.ipynb`) |
+| 2026-12-24 | Yasin  | Merged the evaluation, experiments and error analysis into `assignment2_solution.ipynb` |
