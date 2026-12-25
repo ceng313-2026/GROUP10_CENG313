@@ -86,6 +86,10 @@ CNN submissions (Salih; the first score column is private, the second is public)
 
 ![CNN late submissions](submissions/kaggle_cnn.png)
 
+Check run of the final model with 1 GPU (same score as with 2 GPUs):
+
+![Check run with 1 GPU](submissions/kaggle_cnn_1gpu.png)
+
 | Date       | Method                                                | Public score | Private score | Notes                                                                          |
 | ---------- | ----------------------------------------------------- | ------------ | ------------- | ------------------------------------------------------------------------------ |
 | 2026-11-02 | B1: mean normalized position                          | 0.01043      | 0.00801       | Every tomogram predicted as positive; almost no prediction falls within 1000 Å |
@@ -98,6 +102,7 @@ CNN submissions (Salih; the first score column is private, the second is public)
 | 2026-12-22 | CNN 4x data + TTA | 0.29227 | 0.32549 | Val F2 0.701, threshold 0.1039 |
 | 2026-12-22 | CNN 4x + hard negative round 2 + TTA (2 GPU) | 0.41322 | 0.42028 | Val F2 0.864, threshold 0.2165 |
 | 2026-12-22 | CNN 4x + hard negative round 1 + TTA (2 GPU), **final model** | 0.42746 | 0.43599 | Val F2 0.810, threshold 0.1375. Chosen for the higher mean of public and private |
+| 2026-12-23 | Final model again with 1 GPU (`kaggle/submit_cnn.py`) | 0.42746 | 0.43599 | Check run, same score as with 2 GPUs |
 
 ## Getting the data
 
@@ -141,7 +146,7 @@ GROUP10_CENG313/
 ├── assignment2_solution.ipynb       # Assignment 2: 3D U-Net solution (run in Colab)
 ├── src/
 │   ├── data.py      # loading and downsampling tomograms, 3D training crops
-│   ├── plots.py     # EDA plotting helpers
+│   ├── plots.py     # EDA and evaluation plots
 │   ├── utils.py     # F2 metric, validation split, results table, error table
 │   ├── models.py    # baselines B0, B1, B2; 3D U-Net and its prediction
 │   └── train.py     # CNN training, threshold choice, hard negatives
